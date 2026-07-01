@@ -1,5 +1,7 @@
 import os
 from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs, urlparse
 
 from cloakbrowser import launch_async
 
@@ -16,14 +18,18 @@ DAILY_LIMIT_MESSAGE = (
 class ZhipinBot:
     def __init__(self, config: BotConfig) -> None:
         self.config = config
-        self.browser = None
-        self.context = None
-        self.page = None
+        self.browser: Any | None = None
+        self.context: Any | None = None
+        self.page: Any | None = None
+        self.login_state_restored = False
 
     async def run(self) -> None:
         Path(self.config.final_screenshot_path).parent.mkdir(exist_ok=True)
 
-        self.browser = await launch_async(headless=False, humanize=True)
+        self.browser = await launch_async(
+            headless=False,
+            humanize=self.config.humanize_browser,
+        )
 
         try:
             await self._open_context()
@@ -40,10 +46,19 @@ class ZhipinBot:
                 f"Found {self.config.storage_state_path}; restoring login state.",
                 title="Login state",
             )
-            self.context = await self.browser.new_context(
-                storage_state=self.config.storage_state_path,
-            )
-            return
+            try:
+                self.context = await self.browser.new_context(
+                    storage_state=self.config.storage_state_path,
+                )
+                self.login_state_restored = True
+                return
+            except Exception as exc:
+                print_panel(
+                    "Failed to load saved login state. "
+                    "A fresh browser context will be opened instead.",
+                    title="Login state warning",
+                )
+                print_message(f"storage_state error: {exc}")
 
         print_panel(
             f"{self.config.storage_state_path} not found; manual login is required.",
@@ -68,8 +83,68 @@ class ZhipinBot:
         except Exception:
             print_message("networkidle timeout; continuing with page inspection...")
 
+    def _is_target_search_page(self) -> bool:
+        current = urlparse(self.page.url)
+        target = urlparse(self.config.target_url)
+        if current.scheme != target.scheme or current.netloc != target.netloc:
+            return False
+        if current.path != target.path:
+            return False
+
+        current_query = parse_qs(current.query, keep_blank_values=True)
+        target_query = parse_qs(target.query, keep_blank_values=True)
+        for key, value in target_query.items():
+            if current_query.get(key) != value:
+                return False
+
+        return True
+
+    async def _restore_job_list(self) -> None:
+        current_url = self.page.url
+        if self._is_target_search_page():
+            print_message("Refreshing job list page...")
+            await self.page.reload(
+                wait_until="domcontentloaded",
+                timeout=self.config.navigation_timeout_ms,
+            )
+            try:
+                await self.page.wait_for_load_state(
+                    "networkidle",
+                    timeout=self.config.network_idle_timeout_ms,
+                )
+            except Exception:
+                print_message("networkidle timeout after refresh; continuing...")
+            return
+
+        print_panel(
+            "Page navigated away from the target job list. "
+            "Reloading the configured job list URL and continuing.",
+            title="Navigation",
+        )
+        print_message(f"current url: {current_url}")
+        print_message(f"target url: {self.config.target_url}")
+
+        await self.page.goto(
+            self.config.target_url,
+            wait_until="domcontentloaded",
+            timeout=self.config.navigation_timeout_ms,
+        )
+        try:
+            await self.page.wait_for_load_state(
+                "networkidle",
+                timeout=self.config.network_idle_timeout_ms,
+            )
+        except Exception:
+            print_message("networkidle timeout after returning; continuing...")
+
+    async def _ensure_target_page(self) -> None:
+        if self._is_target_search_page():
+            return
+
+        await self._restore_job_list()
+
     async def _ensure_login_state(self) -> None:
-        if os.path.exists(self.config.storage_state_path):
+        if self.login_state_restored:
             return
 
         title = await self.page.title()
@@ -90,18 +165,74 @@ class ZhipinBot:
             print_message(
                 f"\nRound started: {round_index + 1}/{self.config.max_rounds}",
             )
-            cards = await self._wait_for_job_cards()
-            print_message(f"Found {len(cards)} job cards.")
-
-            for index, card in enumerate(cards):
-                should_stop = await self._process_card(index, len(cards), card)
-                if should_stop:
-                    return
+            should_stop = await self._process_round()
+            if should_stop:
+                return
 
             print_message("\nRound finished.")
             if round_index + 1 < self.config.max_rounds:
                 print_message("Waiting 30 seconds before the next round...")
                 await self.page.wait_for_timeout(self.config.between_rounds_delay_ms)
+
+    async def _process_round(self) -> bool:
+        processed_count = 0
+
+        while processed_count < self.config.max_jobs_per_round:
+            await self._ensure_target_page()
+            cards = await self._wait_for_job_cards()
+            total_cards = len(cards)
+            if total_cards == 0:
+                print_message("No job cards found; ending this round.")
+                return False
+
+            remaining = self.config.max_jobs_per_round - processed_count
+            jobs_in_this_batch = min(
+                total_cards,
+                remaining,
+                self.config.jobs_per_refresh,
+            )
+            print_message(
+                f"Found {total_cards} job cards; processing {jobs_in_this_batch} "
+                "before refresh.",
+            )
+
+            for index in range(jobs_in_this_batch):
+                try:
+                    await self._ensure_target_page()
+                    cards = await self._wait_for_job_cards()
+                    if index >= len(cards):
+                        print_message(
+                            "The job list became shorter after navigation; "
+                            "refreshing before the next batch.",
+                        )
+                        break
+
+                    label_index = processed_count + 1
+                    should_stop = await self._process_card(
+                        index,
+                        jobs_in_this_batch,
+                        cards[index],
+                        label_index,
+                    )
+                    processed_count += 1
+                except Exception as exc:
+                    print_message(
+                        f"Job {processed_count + 1} failed; skipped. error: {exc}",
+                    )
+                    processed_count += 1
+                    continue
+
+                if should_stop:
+                    return True
+
+            if processed_count < self.config.max_jobs_per_round:
+                await self._restore_job_list()
+            await self.page.wait_for_timeout(self.config.next_page_delay_ms)
+
+        print_message(
+            f"Processed {processed_count}/{self.config.max_jobs_per_round} jobs.",
+        )
+        return False
 
     async def _wait_for_job_cards(self):
         try:
@@ -133,13 +264,27 @@ class ZhipinBot:
             print_message("body preview:")
             print_message(body_text[:1200])
 
-    async def _process_card(self, index: int, total: int, card) -> bool:
-        print_message(f"\nProcessing job {index + 1}/{total}...")
+    async def _process_card(
+        self,
+        index: int,
+        total: int,
+        card,
+        label_index: int,
+    ) -> bool:
+        print_message(
+            f"\nProcessing job {label_index}/{self.config.max_jobs_per_round} "
+            f"(batch item {index + 1}/{total})...",
+        )
         await card.click()
         await self.page.wait_for_timeout(self.config.after_card_click_delay_ms)
 
-        chat_buttons = await self.page.locator(self.config.chat_button_selector).all()
-        if not chat_buttons:
+        chat_button = self.page.locator(self.config.chat_button_selector).first
+        try:
+            await chat_button.wait_for(
+                state="visible",
+                timeout=self.config.action_timeout_ms,
+            )
+        except Exception:
             print_message("No chat button found; skipped.")
             return False
 
@@ -149,7 +294,7 @@ class ZhipinBot:
                 print_message("Skipped.")
                 return False
 
-        await chat_buttons[0].click()
+        await chat_button.click(timeout=self.config.action_timeout_ms)
         print_message("Chat button clicked.")
         await self.page.wait_for_timeout(self.config.after_chat_click_delay_ms)
 
@@ -160,7 +305,7 @@ class ZhipinBot:
             )
             sure_button = self.page.locator(self.config.limit_confirm_selector)
             if await sure_button.is_visible():
-                await sure_button.click()
+                await sure_button.click(timeout=self.config.action_timeout_ms)
             return True
 
         await self._close_chat_popup()
@@ -177,7 +322,7 @@ class ZhipinBot:
     async def _close_chat_popup(self) -> None:
         cancel_button = self.page.locator(self.config.cancel_button_selector)
         if await cancel_button.is_visible():
-            await cancel_button.click()
+            await cancel_button.click(timeout=self.config.action_timeout_ms)
             print_message("Popup closed.")
             return
 
@@ -196,11 +341,20 @@ class ZhipinBot:
     async def _close(self) -> None:
         print_message("\nClosing browser...")
         if self.page:
-            await self.page.screenshot(path=self.config.final_screenshot_path)
-            print_message(
-                f"Final screenshot saved: {self.config.final_screenshot_path}",
-            )
+            try:
+                await self.page.screenshot(path=self.config.final_screenshot_path)
+                print_message(
+                    f"Final screenshot saved: {self.config.final_screenshot_path}",
+                )
+            except Exception as exc:
+                print_message(f"Failed to save final screenshot: {exc}")
         if self.context:
-            await self.context.close()
+            try:
+                await self.context.close()
+            except Exception as exc:
+                print_message(f"Failed to close context: {exc}")
         if self.browser:
-            await self.browser.close()
+            try:
+                await self.browser.close()
+            except Exception as exc:
+                print_message(f"Failed to close browser: {exc}")
