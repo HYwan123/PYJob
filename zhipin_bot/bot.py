@@ -350,6 +350,13 @@ class ZhipinBot:
                 print_message(f"Failed to save final screenshot: {exc}")
         if self.context:
             try:
+                await self.context.storage_state(path=self.config.storage_state_path)
+                print_message(
+                    f"Login state saved: {self.config.storage_state_path}",
+                )
+            except Exception as exc:
+                print_message(f"Failed to save login state: {exc}")
+            try:
                 await self.context.close()
             except Exception as exc:
                 print_message(f"Failed to close context: {exc}")

@@ -45,9 +45,11 @@ uv run python -m main
 职位搜索相关：
 
 ```python
-city = "101020100"
-job_type = "1901"
-keyword = "python"
+city = "101020100"          # 城市编码，当前是上海
+job_type = "1901"           # 职位类型，1901 表示全职
+experience = "101"          # 工作经验，101 表示经验不限
+# experience = None         # 不需要工作经验筛选时，改成 None
+keyword = "python"          # 搜索关键词
 ```
 
 运行节奏相关：
@@ -62,7 +64,8 @@ jobs_per_refresh = 5
 
 - `keyword`：搜索关键词，例如 `python`、`agent开发`。
 - `city`：城市编码。
-- `job_type`：职位类型编码。
+- `job_type`：职位类型编码，当前 `1901` 表示全职。
+- `experience`：工作经验编码，当前 `101` 表示经验不限；设为 `None` 时不会拼接 `experience` 参数。
 - `max_rounds`：完整任务轮数。通常保持 `1` 即可。
 - `max_jobs_per_round`：每一轮最多处理多少个职位。
 - `jobs_per_refresh`：处理多少个职位后刷新一次页面。
@@ -70,9 +73,18 @@ jobs_per_refresh = 5
 - `keep_open_at_end`：结束前是否等待回车再关闭浏览器。
 - `humanize_browser`：是否开启 CloakBrowser 的人类化鼠标/滚动模拟。
 
-`target_url` 会根据 `base_url`、`city`、`job_type`、`keyword` 自动生成，不需要手写整条搜索 URL。
+`target_url` 会根据 `base_url`、`city`、`job_type`、`experience`、`keyword` 自动生成，不需要手写整条搜索 URL。
 
-当前默认效果：
+当前默认生成的搜索参数相当于：
+
+```text
+city=101020100
+jobType=1901
+experience=101
+query=python
+```
+
+当前默认运行效果：
 
 ```text
 跑 1 轮
