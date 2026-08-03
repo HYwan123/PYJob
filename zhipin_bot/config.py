@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from urllib.parse import urlencode
 
 
@@ -10,6 +10,11 @@ class BotConfig:
     # 城市编码：101020100 表示上海。
     city: str = "101020100"
 
+    # 区,按编号
+    multi_business_district: list[str] = field(
+        default_factory=lambda: ["310104", "310105", "310114", "310107", "310118"],
+    )
+
     # 职位类型：1901 表示全职。
     job_type: str = "1901"
 
@@ -17,7 +22,7 @@ class BotConfig:
     experience: str | None = None
 
     # 搜索关键词，例如 python、agent开发、agent 全栈。
-    keyword: str = "agent 全栈"
+    keyword: str = "fastapi"
 
     # 登录状态文件，保存 cookies/localStorage 等 Playwright storage state。
     storage_state_path: str = "auth.json"
@@ -89,6 +94,8 @@ class BotConfig:
             "jobType": self.job_type,
             "query": self.keyword,
         }
+        if self.multi_business_district:
+            params["multiBusinessDistrict"] = ",".join(self.multi_business_district)
         if self.experience:
             params["experience"] = self.experience
 
